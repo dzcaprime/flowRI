@@ -77,17 +77,36 @@ class kura_Dataset(Dataset):
         return len(self.use_index_list)
 
 
-def get_dataloader(train=True, val=True, seed=1, num_nodes=50, batch_size=16, gt_mr=0.5, T=100, density=0.5, noise=False, amortized=False):
+def get_dataloader(
+    train=True,
+    val=True,
+    seed=1,
+    num_nodes=50,
+    batch_size=16,
+    gt_mr=0.5,
+    T=100,
+    density=0.5,
+    noise=False,
+    amortized=False,
+    num_workers=0,
+):
 
     # only to obtain total length of dataset
+    loader_kwargs = {
+        "batch_size": batch_size,
+        "shuffle": 1,
+        "num_workers": num_workers,
+    }
+    if num_workers > 0:
+      loader_kwargs["persistent_workers"] = True
     if train == True and val == False:
       dataset = kura_Dataset(train=True, val=False, seed=seed, num_nodes=num_nodes, gt_mr=gt_mr, eval_length=T, density=density, noise=noise, amortized=amortized)
-      loader = DataLoader(dataset, batch_size=batch_size, shuffle=1)
+      loader = DataLoader(dataset, **loader_kwargs)
     elif train == True and val == True:
       dataset = kura_Dataset(train=True, val=True, seed=seed, num_nodes=num_nodes, gt_mr=gt_mr, eval_length=T, density=density, noise=noise, amortized=amortized)
-      loader = DataLoader(dataset, batch_size=batch_size, shuffle=1)
+      loader = DataLoader(dataset, **loader_kwargs)
     elif train == False:
       dataset = kura_Dataset(train=False, seed=seed, num_nodes=num_nodes, gt_mr=gt_mr, eval_length=T, density=density, noise=noise, amortized=amortized)
-      loader = DataLoader(dataset, batch_size=batch_size, shuffle=1)
+      loader = DataLoader(dataset, **loader_kwargs)
     
     return loader
