@@ -21,7 +21,8 @@ model:
   timeemb: 128
   featureemb: 16
   target_strategy: "customed"
-  sampling: 'DDPM'
+  sampling: 'FLOW'
+  flow_steps: 50
   schedule: 'uniform' 
   sample_step: 10
   time_steps: 49

@@ -170,29 +170,64 @@ class diff_models(nn.Module):
 
         # self.latest_graph = torch.zeros(config['model']["number_series"], config['model']["number_series"]-1)
 
+    def _record_edges(self, edges_with_self, target_list):
+        if not hasattr(setting, "record_mat"):
+            return
+        for i in range(edges_with_self.shape[0]):
+            setting.record_mat[target_list[i].long()] += edges_with_self[i].detach().cpu()
+
+    def _strip_self_edges(self, edges_with_self, target_list):
+        B, K = edges_with_self.shape
+        pre_edges = torch.zeros(B, max(K - 1, 1)).to(edges_with_self.device)
+        for i in range(B):
+            target = target_list[i].long()
+            if K > 1:
+                pre_edges[i] = torch.cat(
+                    [edges_with_self[i, :target], edges_with_self[i, target + 1:]]
+                )
+            else:
+                pre_edges[i] = edges_with_self[i, :1]
+        return pre_edges
+
+    def infer_edges(self, x, target_list, epoch_no=None, record_edges=True, edge_mode="stochastic"):
+        B, _, K, _ = x.shape
+        h_edges = self.relation(x, target_list)
+        edge_mode = str(edge_mode).lower()
+        if edge_mode == "deterministic":
+            pre_edges = torch.softmax(h_edges, dim=-1)[:, :, 0]
+        elif edge_mode == "stochastic":
+            sampled_edges = gumbel_softmax(h_edges, epoch_no=epoch_no, tau=1, hard=True)
+            pre_edges = sampled_edges[:, :, 0]
+        else:
+            raise ValueError(f"Unsupported edge_mode: {edge_mode}")
+
+        edges_new = torch.zeros(B, K).to(pre_edges.device)
+        one_value = torch.ones(1).to(pre_edges.device)
+        for i in range(B):
+            target = target_list[i].long()
+            edges_new[i] = torch.cat(
+                [pre_edges[i, :target], one_value, pre_edges[i, target:]]
+            )
+
+        if record_edges:
+            self._record_edges(edges_new, target_list)
+        return edges_new, pre_edges
+
     def forward(self, x, cond_info, diffusion_step, target_list, **kwargs):
         B, inputdim, K, L = x.shape
-        # assign parameters values
         epoch_no = kwargs['epoch_no']
+        fixed_edges = kwargs.get("fixed_edges", None)
+        record_edges = kwargs.get("record_edges", True)
 
-        # h_edges: (B, K-1, 2)
-        h_edges = self.relation(x, target_list)
-
-        sampled_edges = gumbel_softmax(h_edges, epoch_no=epoch_no, tau=1, hard=True)
-
-        edges = sampled_edges[:,:,0] 
-        pre_edges = sampled_edges[:,:,0] 
-        reg_loss = pre_edges 
-
-        edges_temp = pre_edges.clone().detach() 
-        edges_new = torch.zeros(B, K).to(edges.device)
-        edges_temp_new = torch.zeros(B, K)
-        for i in range(B):
-            edges_new[i] = torch.cat([edges[i, :target_list[i].long()],  torch.tensor([1]).to(edges.device), edges[i, target_list[i].long():]])
-            edges_temp_new[i] = torch.cat([edges_temp[i, :target_list[i].long()], torch.tensor([1]).to(edges_temp.device), edges_temp[i, target_list[i].long():]])
-
-        for i in range(B):
-            setting.record_mat[target_list[i].long()] += edges_temp_new[i]
+        if fixed_edges is None:
+            edges_new, reg_loss = self.infer_edges(
+                x, target_list=target_list, epoch_no=epoch_no, record_edges=record_edges
+            )
+        else:
+            edges_new = fixed_edges.to(x.device)
+            reg_loss = self._strip_self_edges(edges_new, target_list)
+            if record_edges:
+                self._record_edges(edges_new, target_list)
 
         x = x.reshape(B, inputdim, K * L)
         x = self.input_projection(x)

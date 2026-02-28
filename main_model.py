@@ -36,6 +36,14 @@ class DiffRI_base(nn.Module):
 
         # parameters for diffusion models
         self.num_steps = config_diff["num_steps"]
+        self.sampling_mode = str(self.config["model"].get("sampling", "DDPM")).upper()
+        self.is_flow_mode = self.sampling_mode == "FLOW"
+        self.flow_steps = int(self.config["model"].get("flow_steps", self.num_steps))
+        self.flow_solver = str(self.config["model"].get("flow_solver", "euler")).lower()
+        self.flow_edge_mode = str(self.config["model"].get("flow_edge_mode", "stochastic")).lower()
+        self.flow_mean_mode = bool(self.config["model"].get("flow_mean_mode", False))
+        self.flow_mean_fd_eps = float(self.config["model"].get("flow_mean_fd_eps", 0.05))
+        self.flow_sampler = str(self.config["model"].get("flow_sampler", "iterative")).lower()
         if config_diff["schedule"] == "quad":
             self.beta = np.linspace(
                 config_diff["beta_start"] ** 0.5, config_diff["beta_end"] ** 0.5, self.num_steps
@@ -146,6 +154,116 @@ class DiffRI_base(nn.Module):
                                             0 else 1) + 0.01 * torch.abs(l1_loss - self.density)
         return loss
 
+    def calc_flow_loss_valid(
+        self, observed_data, cond_mask, observed_mask, side_info, is_train, epoch_no, target_list, target_mask=None, set_t=-1
+    ):
+        loss_sum = 0
+        for t in range(self.num_steps):
+            loss = self.calc_flow_loss(
+                observed_data,
+                cond_mask,
+                observed_mask,
+                side_info,
+                is_train,
+                set_t=t,
+                target_mask=target_mask,
+                target_list=target_list,
+                epoch_no=epoch_no,
+            )
+            loss_sum += loss.detach()
+        return loss_sum / self.num_steps
+
+    def calc_flow_loss(
+        self, observed_data, cond_mask, observed_mask, side_info, is_train, epoch_no, target_list, target_mask=None, set_t=-1
+    ):
+        B, _, _ = observed_data.shape
+        if target_mask is None:
+            target_mask = observed_mask - cond_mask
+        if is_train != 1:
+            denom = max(self.num_steps - 1, 1)
+            t_scalar = set_t / denom
+            t = (torch.ones(B).to(self.device) * t_scalar).float()
+        else:
+            t = torch.rand(B).to(self.device)
+        t = t.clamp(0.0, 1.0)
+        t_reshape = t.unsqueeze(1).unsqueeze(2)
+
+        noise = torch.randn_like(observed_data)
+        flow_state = (1.0 - t_reshape) * observed_data + t_reshape * noise
+        total_input = self.set_input_to_diffmodel(
+            flow_state, observed_data, cond_mask, target_mask
+        )
+
+        step_index = torch.clamp(
+            (t * (self.num_steps - 1)).long(), min=0, max=self.num_steps - 1
+        )
+
+        if self.flow_mean_mode:
+            fixed_edges, _ = self.diffmodel.infer_edges(
+                total_input.to(dtype=torch.float),
+                target_list=target_list,
+                epoch_no=epoch_no,
+                record_edges=False,
+                edge_mode=self.flow_edge_mode,
+            )
+            predicted, l1_loss = self.diffmodel(
+                total_input,
+                side_info,
+                step_index,
+                target_list,
+                epoch_no=epoch_no,
+                fixed_edges=fixed_edges,
+                record_edges=False,
+            )
+
+            eps = min(max(self.flow_mean_fd_eps, 1e-4), 0.5)
+            t_prev = (t - eps).clamp(min=0.0, max=1.0)
+            t_prev_reshape = t_prev.unsqueeze(1).unsqueeze(2)
+            delta_t = (t - t_prev).unsqueeze(1).unsqueeze(2).clamp(min=1e-4)
+
+            flow_state_prev = (1.0 - t_prev_reshape) * observed_data + t_prev_reshape * noise
+            total_input_prev = self.set_input_to_diffmodel(
+                flow_state_prev, observed_data, cond_mask, target_mask
+            )
+            step_index_prev = torch.clamp(
+                (t_prev * (self.num_steps - 1)).long(), min=0, max=self.num_steps - 1
+            )
+            with torch.no_grad():
+                predicted_prev, _ = self.diffmodel(
+                    total_input_prev,
+                    side_info,
+                    step_index_prev,
+                    target_list,
+                    epoch_no=None,
+                    fixed_edges=fixed_edges,
+                    record_edges=False,
+                )
+
+            target_velocity = noise - observed_data
+            target_velocity_target = self.gather_target_prediction(target_velocity, target_list)
+            target_mask_target = self.gather_target_prediction(target_mask, target_list)
+            du_dt = (predicted.detach() - predicted_prev) / delta_t
+            target_mean_velocity = target_velocity_target - t_reshape * du_dt
+            residual = (target_mean_velocity.detach() - predicted) * target_mask_target
+            num_eval = target_mask_target.sum()
+        else:
+            predicted, l1_loss = self.diffmodel(
+                total_input, side_info, step_index, target_list, epoch_no=epoch_no
+            )
+            target_velocity = noise - observed_data
+            residual = (target_velocity - predicted) * target_mask
+            num_eval = target_mask.sum()
+
+        l1_loss = torch.sum(l1_loss) / torch.numel(l1_loss)
+
+        if self.config["exp_set"]["no-reg"]:
+            loss = (residual ** 2).sum() / (num_eval if num_eval > 0 else 1)
+        else:
+            loss = (residual ** 2).sum() / (num_eval if num_eval > 0 else 1) + 0.01 * torch.abs(
+                l1_loss - self.density
+            )
+        return loss
+
     def compute_alpha(self, beta, t):
         beta = torch.tensor(beta).to(self.device)
         beta = torch.cat([torch.zeros(1).to(self.device), beta], dim=0)
@@ -195,6 +313,18 @@ class DiffRI_base(nn.Module):
                 [cond_obs, noisy_target], dim=1)  # (B,2,K,L)
         return total_input
 
+    def scatter_target_prediction(self, prediction, target_list, num_nodes):
+        B, _, L = prediction.shape
+        full_prediction = torch.zeros(B, num_nodes, L).to(prediction.device)
+        indices = target_list.long()
+        full_prediction[torch.arange(B), indices, :] = prediction.squeeze(1)
+        return full_prediction
+
+    def gather_target_prediction(self, values, target_list):
+        B, _, L = values.shape
+        index = target_list.long().view(B, 1, 1).expand(B, 1, L)
+        return values.gather(1, index)
+
     def impute(self, observed_data, cond_mask, target_mask, side_info, n_samples, target_list):
         B, K, L = observed_data.shape
 
@@ -212,7 +342,7 @@ class DiffRI_base(nn.Module):
 
             current_sample = torch.randn_like(observed_data)
 
-            if self.config['model']['sampling'] == 'DDPM':
+            if self.sampling_mode == 'DDPM':
                 for t in range(self.num_steps - 1, -1, -1):
                     if self.is_unconditional == True:
                         diff_input = cond_mask * \
@@ -243,7 +373,7 @@ class DiffRI_base(nn.Module):
 
                 imputed_samples[:, i] = current_sample.detach()
 
-            elif self.config['model']['sampling'] == 'DDIM':
+            elif self.sampling_mode == 'DDIM':
 
                 if self.config['model']['schedule'] == "uniform":
                     skip = self.num_steps // self.config['model']['sample_step']
@@ -264,6 +394,69 @@ class DiffRI_base(nn.Module):
                     observed_data, cond_mask, target_mask, side_info, seq, self.beta, eta=0.0, target_list=target_list)
                 xs = xs.squeeze(1)
                 imputed_samples[:, i] = xs.detach()
+            elif self.sampling_mode == 'FLOW':
+                flow_steps = max(1, self.flow_steps)
+                dt = 1.0 / flow_steps
+                cond_obs = (cond_mask * observed_data).unsqueeze(1)
+                # Fixed graph is inferred once from conditioned observations.
+                noisy_target = torch.zeros_like(cond_obs)
+                graph_input = torch.cat([cond_obs, noisy_target], dim=1)
+                fixed_edges, _ = self.diffmodel.infer_edges(
+                    graph_input.to(dtype=torch.float),
+                    target_list=target_list,
+                    epoch_no=None,
+                    record_edges=True,
+                    edge_mode=self.flow_edge_mode,
+                )
+
+                def predict_velocity(sample_state, step_index_val):
+                    step_index = torch.full(
+                        (B,), step_index_val, dtype=torch.long
+                    ).to(self.device)
+                    cond_obs_local = (cond_mask * observed_data).unsqueeze(1)
+                    noisy_target_local = (target_mask * sample_state).unsqueeze(1)
+                    diff_input_local = torch.cat([cond_obs_local, noisy_target_local], dim=1)
+                    velocity_local, _ = self.diffmodel(
+                        diff_input_local.to(dtype=torch.float),
+                        side_info,
+                        step_index,
+                        target_list=target_list,
+                        epoch_no=None,
+                        fixed_edges=fixed_edges,
+                        record_edges=False,
+                    )
+                    return self.scatter_target_prediction(velocity_local, target_list, K)
+
+                if self.flow_mean_mode and self.flow_sampler == "mean_one_step":
+                    velocity_full = predict_velocity(current_sample, self.num_steps - 1)
+                    current_sample = current_sample - velocity_full
+                    current_sample = cond_mask * observed_data + target_mask * current_sample
+                else:
+                    for step in range(flow_steps, 0, -1):
+                        normalized_t = step / flow_steps
+                        step_index_val = min(
+                            self.num_steps - 1,
+                            int(round(normalized_t * (self.num_steps - 1))),
+                        )
+
+                        velocity_full = predict_velocity(current_sample, step_index_val)
+                        if self.flow_solver == "heun" and step > 1:
+                            euler_state = current_sample - dt * velocity_full
+                            euler_state = cond_mask * observed_data + target_mask * euler_state
+
+                            next_normalized_t = (step - 1) / flow_steps
+                            next_step_index_val = min(
+                                self.num_steps - 1,
+                                int(round(next_normalized_t * (self.num_steps - 1))),
+                            )
+                            velocity_next = predict_velocity(euler_state, next_step_index_val)
+                            current_sample = current_sample - 0.5 * dt * (velocity_full + velocity_next)
+                        else:
+                            current_sample = current_sample - dt * velocity_full
+                        current_sample = cond_mask * observed_data + target_mask * current_sample
+                imputed_samples[:, i] = current_sample.detach()
+            else:
+                raise NotImplementedError(f"Unsupported sampling mode: {self.sampling_mode}")
 
         return imputed_samples
 
@@ -284,7 +477,10 @@ class DiffRI_base(nn.Module):
             target_mask = None
             target_list = None
         side_info = self.get_side_info(observed_tp, cond_mask)
-        loss_func = self.calc_loss if is_train == 1 else self.calc_loss_valid
+        if self.is_flow_mode:
+            loss_func = self.calc_flow_loss if is_train == 1 else self.calc_flow_loss_valid
+        else:
+            loss_func = self.calc_loss if is_train == 1 else self.calc_loss_valid
         return loss_func(observed_data, cond_mask, observed_mask, side_info, is_train, epoch_no=epoch_no, target_mask=target_mask, target_list=target_list)
 
     def evaluate(self, batch, s_list, n_samples):
